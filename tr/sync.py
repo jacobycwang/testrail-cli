@@ -30,7 +30,11 @@ def sync(
     since: str | None = typer.Option(None, "--since", help="ISO 8601 lower bound for case updates"),
     runs: int = typer.Option(DEFAULT_RUNS, "--runs", help="Recent runs to scan for statuses"),
     sleep: float = typer.Option(DEFAULT_SLEEP, "--sleep", help="Seconds to wait between requests"),
-    full: bool = typer.Option(False, "--full", help="Ignore the stored last_sync and refetch all"),
+    full: bool = typer.Option(
+        False,
+        "--full",
+        help="Refetch all cases and check for permanent deletions unless --since is set",
+    ),
 ) -> None:
     """Flatten TestRail into the local markdown cache; every active project unless narrowed."""
     started = datetime.now(UTC).replace(microsecond=0)
@@ -59,10 +63,13 @@ def sync(
     if only is not None:
         emit(summaries[0])
         return
+    removed = [case_id for summary in summaries for case_id in summary["removed_case_ids"]]
     emit(
         {
             "projects": summaries,
             "cases_written": sum(summary["cases_written"] for summary in summaries),
+            "cases_removed": len(removed),
+            "removed_case_ids": removed,
             "dir": str(cfg.cache_dir),
         }
     )
@@ -103,7 +110,27 @@ def _sync_project(
 
     for case in cases:
         _write_case(out_dir, case, meta, shared_steps, latest)
-    hint(f"wrote {len(cases)} cases to {out_dir / 'cases'}")
+    written = len(cases)
+
+    cached = _cached_cases(out_dir)
+    deleted = cached.keys() & _deleted_case_ids(client, project_id, suite_ids)
+    if updated_after is None:
+        fetched = {int(case["id"]) for case in cases if case.get("id") is not None}
+        for case_id in sorted(cached.keys() - fetched - deleted):
+            case = _check_missing_case(client, case_id, suite_ids)
+            if case is None:
+                deleted.add(case_id)
+            else:
+                _write_case(out_dir, case, meta, shared_steps, latest)
+                written += 1
+    hint(f"wrote {written} cases to {out_dir / 'cases'}")
+
+    # Defer even confirmed deletions until every lookup and write has succeeded.
+    removed = sorted(deleted)
+    for case_id in removed:
+        cached[case_id].unlink()
+    if removed:
+        hint(f"removed {len(removed)} cases from {out_dir / 'cases'}")
 
     meta["last_sync"] = _iso(started)
     meta["project_id"] = project_id
@@ -112,7 +139,9 @@ def _sync_project(
 
     return {
         "project_id": project_id,
-        "cases_written": len(cases),
+        "cases_written": written,
+        "cases_removed": len(removed),
+        "removed_case_ids": removed,
         "sections": len(meta["sections"]),
         "shared_steps": len(shared_steps),
         "runs_scanned": runs_scanned,
@@ -236,20 +265,69 @@ def _section_path(section_id: str, by_id: dict[str, dict]) -> str:
 
 
 def _fetch_cases(
-    client: APIClient, project_id: int, suite_ids: list[int | None], updated_after: int | None
+    client: APIClient,
+    project_id: int,
+    suite_ids: list[int | None],
+    updated_after: int | None = None,
+    *,
+    deleted: bool = False,
 ) -> list[dict]:
     cases: list[dict] = []
     for suite_id in suite_ids:
         params: dict[str, Any] = {"limit": CASE_PAGE_SIZE}
         if suite_id is not None:
             params = {"suite_id": suite_id, **params}
-        if updated_after is not None:
+        if deleted:
+            params["is_deleted"] = 1
+        elif updated_after is not None:
             params["updated_after"] = updated_after
         cases += _items(
             client.paginate(f"get_cases/{project_id}", params, max_pages=SYNC_MAX_PAGES), "cases"
         )
-    hint(f"fetched {len(cases)} cases")
+    if not deleted:
+        hint(f"fetched {len(cases)} cases")
     return cases
+
+
+def _deleted_case_ids(client: APIClient, project_id: int, suite_ids: list[int | None]) -> set[int]:
+    try:
+        rows = _fetch_cases(client, project_id, suite_ids, deleted=True)
+    except APIError as exc:
+        if exc.status != 400:
+            raise
+        hint("server rejected is_deleted=1 (HTTP 400), skipping the deleted case list")
+        return set()
+    # Some servers ignore the filter and return live cases.
+    return {int(row["id"]) for row in rows if row.get("is_deleted") and "id" in row}
+
+
+def _cached_cases(out_dir: Path) -> dict[int, Path]:
+    cases_dir = out_dir / "cases"
+    if out_dir.is_symlink() or cases_dir.is_symlink():
+        return {}
+    return {
+        int(path.stem[1:]): path
+        for path in cases_dir.glob("C*.md")
+        if re.fullmatch(r"C[0-9]+\.md", path.name) and path.is_file()
+    }
+
+
+def _check_missing_case(
+    client: APIClient, case_id: int, suite_ids: list[int | None]
+) -> dict | None:
+    """Offset pagination can skip a live case if earlier rows disappear during sync."""
+    try:
+        case = client.get(f"get_case/{case_id}")
+    except APIError as exc:
+        if exc.status == 400 and "not a valid test case" in exc.body:
+            return None
+        raise
+    suite_id = case.get("suite_id")
+    if case.get("is_deleted"):
+        return None
+    if suite_id is not None and suite_ids != [None] and int(suite_id) not in suite_ids:
+        return None
+    return case
 
 
 def _fetch_shared_steps(client: APIClient, project_id: int, out_dir: Path) -> dict[int, dict]:

@@ -20,6 +20,9 @@ testrail auth status || uv tool install git+ssh://git@github.com/jacobycwang/tes
 
 ## Typical workflow
 1. `testrail sync` once per session (incremental, cheap). With no `--project` it walks every active project; the first sync of a big instance takes a few minutes.
+   Every sync removes cached cases marked as deleted. Use `testrail sync --full` to catch permanent
+   deletions too. A full or first sync verifies missing cases individually. `--since` skips that
+   check even with `--full`. Read `cases_removed` and `removed_case_ids` in the JSON summary.
 2. Find candidates: `testrail search "<word from the change>"` and/or `testrail scope --diff pr.diff --refs KEY-1`.
 3. Read the ones that matter: `testrail case get ID`.
 4. Propose a run: `testrail run add --case-ids ... --name "..."`, show the payload, wait for a yes, then rerun with `--commit`.
