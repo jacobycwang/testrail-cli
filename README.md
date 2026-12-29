@@ -61,6 +61,8 @@ Upgrade later with `uv tool upgrade testrail-cli`.
 
 `sync`, `search` and `scope` cover the whole instance by default; `--project ID` narrows them to one project, and every search result carries the project it came from.
 
+Every sync removes cached cases that TestRail marks as deleted. To catch permanent deletions too, run `testrail sync --full`. A full or first sync checks each missing case individually and refreshes any live case the list skipped. `--since` skips this comparison even with `--full`. The JSON summary reports `cases_removed` and `removed_case_ids`.
+
 Every command prints JSON on stdout. Hints and progress go to stderr, so piping into `jq` just works.
 
 ## Configuration
